@@ -2,30 +2,21 @@
 //
 // What it does: when a game starts (AI_Init), it works out which team is YOURS
 // and clears the OTHER team's five starter slots. Everything is logged to
-// logcat under the tag "wipe" so we can see what happened.
+// logcat under the tag "wipe".
+//
+// No hooking library needed: it patches the first 8 bytes of AI_Init itself.
+// It only does that if those bytes match the ones found in your APK
+// (push {r4-r8,sl,lr} / sub sp,sp,#0x5c); otherwise it leaves the game alone.
 //
 // EXPERIMENTAL: written from the library's exported symbols and the bytes of
-// its starter getter/setter. It has not been run on a device. If the opponent's
-// starters do not change, or the game crashes, send me the "wipe" logcat lines.
+// its starter getter/setter. It has not been run on a device.
 //
-// BUILD (needs Android NDK + a prebuilt armeabi-v7a Dobby, libdobby.a, in ./dobby):
-//   ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=Android.mk NDK_APPLICATION_MK=Application.mk
-//   -> libs/armeabi-v7a/libwipe.so
-//
-// INSTALL (in the APK):
-//   1. Put libwipe.so in lib/armeabi-v7a/ next to libnba2k14.so.
-//   2. In smali for com.t2ksports.nba2k14android.MainActivity, right after the
-//      System.loadLibrary("photoncloud") call, add:
-//          const-string v0, "wipe"
-//          invoke-static {v0}, Ljava/lang/System;->loadLibrary(Ljava/lang/String;)V
-//      (use a free register if v0 is taken there)
-//   3. Rebuild, re-sign, install.
-//
-// NOTE: this edits the opponent's team data in memory, so back up your save/roster
-// first. The change can stick for later games until the roster reloads.
+// Back up your save/roster first: this edits the opponent's team data in memory.
 
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdint.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <android/log.h>
 
@@ -34,12 +25,13 @@
 // Set to 1 to also clear YOUR team's starters. Default: opponent only.
 #define WIPE_MY_TEAM_TOO 0
 
-// From the game's own TeamData_GetStarter/SetStarter: the five starter pointers
-// sit inside TEAMDATA at word 78, i.e. byte offset 312.
+// The five starter pointers sit inside TEAMDATA at word 78 (byte offset 312).
 static const int kStarterOffset = 78 * 4;
 
-// Dobby inline hook, linked from libdobby.a (declared here to avoid header mismatch).
-extern "C" int DobbyHook(void* address, void* replace, void** origin);
+// First two instructions of AI_Init in this APK (neither depends on the PC).
+static const uint32_t kExpect0   = 0xe92d45f0;  // push {r4-r8, sl, lr}
+static const uint32_t kExpect1   = 0xe24dd05c;  // sub  sp, sp, #0x5c
+static const uint32_t kLdrPcNext = 0xe51ff004;  // ldr  pc, [pc, #-4]  (jump to the next word)
 
 typedef void* (*TeamGetter)();
 typedef int   (*FlagFn)(const void* team);
@@ -49,6 +41,40 @@ static TeamGetter g_home = nullptr;
 static TeamGetter g_away = nullptr;
 static FlagFn     g_userFlag = nullptr;
 static AiInitFn   g_origAiInit = nullptr;
+
+static bool installHook(void* target, void* hook, void** origOut) {
+    uint32_t* t = (uint32_t*)target;
+    if ((uintptr_t)target & 3) { LOG("target is not ARM-mode; not hooking"); return false; }
+    if (t[0] != kExpect0 || t[1] != kExpect1) {
+        LOG("unexpected first instructions %08x %08x; not hooking", t[0], t[1]);
+        return false;
+    }
+
+    // Trampoline: the two copied instructions, then jump back to target+8.
+    uint32_t* tramp = (uint32_t*)mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (tramp == (uint32_t*)MAP_FAILED) { LOG("mmap failed"); return false; }
+    tramp[0] = t[0];
+    tramp[1] = t[1];
+    tramp[2] = kLdrPcNext;
+    tramp[3] = (uint32_t)((uintptr_t)target + 8);
+    __builtin___clear_cache((char*)tramp, (char*)(tramp + 4));
+    *origOut = (void*)tramp;
+
+    // Overwrite the start of AI_Init with a jump to our hook.
+    uintptr_t page  = (uintptr_t)sysconf(_SC_PAGESIZE);
+    uintptr_t start = (uintptr_t)target & ~(page - 1);
+    uintptr_t end   = ((uintptr_t)target + 8 + page - 1) & ~(page - 1);
+    if (mprotect((void*)start, end - start, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+        LOG("mprotect failed");
+        return false;
+    }
+    t[1] = (uint32_t)(uintptr_t)hook;
+    t[0] = kLdrPcNext;
+    __builtin___clear_cache((char*)t, (char*)(t + 2));
+    mprotect((void*)start, end - start, PROT_READ | PROT_EXEC);
+    return true;
+}
 
 static void clearStarters(void* team, const char* who) {
     void** s = (void**)((char*)team + kStarterOffset);
@@ -76,7 +102,7 @@ static void hookedAiInit(int arg) {
             LOG("could not tell which team is yours; leaving both alone");
         }
     } else {
-        LOG("team data not available yet; leaving both alone");
+        LOG("team data not available; leaving both alone");
     }
 
     if (g_origAiInit) g_origAiInit(arg);
@@ -98,8 +124,8 @@ static void* installThread(void*) {
 
     if (!g_home || !g_away || !g_userFlag || !aiInit) { LOG("missing symbol; not hooking"); return nullptr; }
 
-    int rc = DobbyHook(aiInit, (void*)hookedAiInit, (void**)&g_origAiInit);
-    LOG("DobbyHook(AI_Init) -> %d", rc);
+    bool ok = installHook(aiInit, (void*)hookedAiInit, (void**)&g_origAiInit);
+    LOG("hook on AI_Init: %s", ok ? "installed" : "FAILED");
     return nullptr;
 }
 
