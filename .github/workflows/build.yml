@@ -1,0 +1,33 @@
+name: Build libwipe.so
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Dobby for armeabi-v7a
+        run: |
+          git clone --depth 1 https://github.com/jmpews/Dobby.git /tmp/Dobby
+          cmake -S /tmp/Dobby -B /tmp/dobby-build \
+            -DCMAKE_TOOLCHAIN_FILE=$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake \
+            -DANDROID_ABI=armeabi-v7a \
+            -DANDROID_PLATFORM=android-21 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DDOBBY_GENERATE_SHARED=OFF \
+            -DDOBBY_BUILD_EXAMPLE=OFF \
+            -DDOBBY_BUILD_TEST=OFF
+          cmake --build /tmp/dobby-build -j4
+          mkdir -p dobby
+          cp "$(find /tmp/dobby-build -name 'libdobby.a' | head -n 1)" dobby/libdobby.a
+
+      - name: Build libwipe.so
+        run: |
+          $ANDROID_NDK_HOME/ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=Android.mk NDK_APPLICATION_MK=Application.mk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libwipe
+          path: libs/armeabi-v7a/libwipe.so
